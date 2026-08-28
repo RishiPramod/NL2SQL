@@ -6,7 +6,8 @@ import json
 import logging
 import asyncio
 from typing import Dict, Any, List, Optional, AsyncGenerator
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 from .config import settings
 from .models import SQLResponse
 from .tools.tool_registry import get_tool_registry, ToolRegistry
@@ -45,14 +46,12 @@ class AgenticGeminiClient:
     """Enhanced Gemini client with autonomous investigation capabilities"""
     
     def __init__(self, db_manager: DatabaseManager):
-        # Configure Gemini API
-        genai.configure(api_key=settings.gemini_api_key)
-        
-        # Initialize the model (using lite version for higher rate limits)
-        self.model = genai.GenerativeModel('gemini-2.5-flash-lite')
+        # Initialize the new google-genai client
+        self.client = genai.Client(api_key=settings.gemini_api_key)
+        self.model_name = 'gemini-2.0-flash'
         
         # Generation config for function calling
-        self.generation_config = genai.types.GenerationConfig(
+        self.generation_config = types.GenerateContentConfig(
             temperature=0.1,
             top_p=0.8,
             top_k=40,
@@ -343,18 +342,34 @@ Use 4-6 tools maximum. Be targeted and relevant to the query."""
         combined_prompt = f"{system_prompt}\n\nUser Request: {user_prompt}"
         
         # Get tool definitions for function calling
-        tool_definitions = self.tool_registry.get_tool_definitions()
+        # IMPORTANT: Limit to essential tools only to reduce token usage per call.
+        # 28 tools = ~3-4k tokens per request which blows through the free tier quickly.
+        ESSENTIAL_TOOLS = {
+            "get_database_schema",
+            "execute_sql_query",
+            "generate_bar_chart",
+            "generate_line_chart",
+            "generate_pie_chart",
+            "generate_scatter_plot",
+            "get_conversation_context",
+            "describe_table",
+            "get_table_sample_data",
+            "generate_business_summary",
+        }
+        all_definitions = self.tool_registry.get_tool_definitions()
+        tool_definitions = [td for td in all_definitions if td.get("name") in ESSENTIAL_TOOLS]
+        logger.info(f"📦 Using {len(tool_definitions)}/{len(all_definitions)} tools (filtered to essentials)")
         
         max_iterations = 8  # Reasonable limit for query-driven investigations
         iteration = 0
         empty_call_count = 0  # Track consecutive empty function calls
         duplicate_call_count = 0  # Track consecutive duplicate tool calls
         
-        # Rate limiting configuration - reduced for faster iteration
-        normal_delay = 30.0  # Normal delay between tool calls (5 seconds)
-        rate_limit_delay = 32.0  # Delay when rate limited
+        # Rate limiting configuration
+        normal_delay = 5.0   # Delay between tool calls (seconds)
+        rate_limit_delay = 65.0  # Delay when rate limited (> 1 minute to reset RPM)
         retry_count = 0
-        max_retries = 2  # Reduced retries since we're using longer delays
+        max_retries = 1  # Only 1 retry to avoid blowing through quota
         
         while iteration < max_iterations:
             iteration += 1
@@ -1002,39 +1017,54 @@ Based on the data collected during this investigation:
         return "\n".join(all_content) if all_content else "- Investigation in progress, metrics will be available upon completion"
     
     async def _generate_with_tools(self, prompt: str, tool_definitions: List[Dict]) -> Any:
-        """Generate response with tool calling capability"""
+        """Generate response with tool calling capability using new google-genai SDK"""
         try:
             # Debug: Log tool definitions
             logger.info(f"🔍 Tool definitions count: {len(tool_definitions)}")
             for i, tool_def in enumerate(tool_definitions[:3]):  # Log first 3 tools
                 logger.info(f"🔍 Tool {i}: {tool_def.get('name', 'UNKNOWN')}")
             
-            # Convert tool definitions to Gemini format
-            tools = [genai.protos.Tool(function_declarations=[
-                genai.protos.FunctionDeclaration(
-                    name=tool_def["name"],
-                    description=tool_def["description"],
-                    parameters=genai.protos.Schema(
-                        type=genai.protos.Type.OBJECT,
-                        properties={
-                            name: genai.protos.Schema(
-                                type=self._convert_type(prop.get("type", "string")),
-                                description=prop.get("description", "")
-                            )
-                            for name, prop in tool_def["parameters"]["properties"].items()
-                        },
-                        required=tool_def["parameters"].get("required", [])
+            # Convert tool definitions to new SDK format
+            function_declarations = []
+            for td in tool_definitions:
+                try:
+                    props = td["parameters"].get("properties", {})
+                    func_decl = types.FunctionDeclaration(
+                        name=td["name"],
+                        description=td["description"],
+                        parameters={
+                            "type": "object",
+                            "properties": {
+                                param_name: {
+                                    "type": param_prop.get("type", "string"),
+                                    "description": param_prop.get("description", "")
+                                }
+                                for param_name, param_prop in props.items()
+                            },
+                            "required": td["parameters"].get("required", [])
+                        }
                     )
-                )
-                for tool_def in tool_definitions
-            ])]
+                    function_declarations.append(func_decl)
+                except Exception as e:
+                    logger.warning(f"⚠️ Skipping tool '{td.get('name', 'unknown')}' due to definition error: {e}")
             
-            # Generate content with tools
-            response = await asyncio.to_thread(
-                self.model.generate_content,
-                prompt,
+            tools = [types.Tool(function_declarations=function_declarations)]
+            
+            # Build config with tools
+            config = types.GenerateContentConfig(
+                temperature=self.generation_config.temperature,
+                top_p=self.generation_config.top_p,
+                top_k=self.generation_config.top_k,
+                max_output_tokens=self.generation_config.max_output_tokens,
                 tools=tools,
-                generation_config=self.generation_config
+            )
+            
+            # Generate content with tools using new SDK
+            response = await asyncio.to_thread(
+                self.client.models.generate_content,
+                model=self.model_name,
+                contents=prompt,
+                config=config
             )
             
             return response
@@ -1045,22 +1075,22 @@ Based on the data collected during this investigation:
             
             # Re-raise rate limiting errors so they can be handled upstream
             if "429" in error_msg or "quota" in error_msg.lower() or "Resource exhausted" in error_msg:
-                logger.warning(f"⚠️ Rate limiting detected in API call: {error_msg}")
+                logger.warning(f"⚠️ Rate limiting detected in API caall: {error_msg}")
                 raise e
             
             return None
     
-    def _convert_type(self, type_str: str) -> genai.protos.Type:
-        """Convert string type to Gemini Type enum"""
+    def _convert_type(self, type_str: str) -> str:
+        """Return JSON Schema type string (used for new SDK schema dicts)"""
         type_mapping = {
-            "string": genai.protos.Type.STRING,
-            "integer": genai.protos.Type.INTEGER,
-            "number": genai.protos.Type.NUMBER,
-            "boolean": genai.protos.Type.BOOLEAN,
-            "array": genai.protos.Type.ARRAY,
-            "object": genai.protos.Type.OBJECT
+            "string": "string",
+            "integer": "integer",
+            "number": "number",
+            "boolean": "boolean",
+            "array": "array",
+            "object": "object"
         }
-        return type_mapping.get(type_str.lower(), genai.protos.Type.STRING)
+        return type_mapping.get(type_str.lower(), "string")
     
     async def simple_nl_to_sql(self, user_query: str, schema: str) -> SQLResponse:
         """Simple NL2SQL conversion (backward compatibility)"""
@@ -1078,9 +1108,10 @@ SQL:"""
         
         try:
             response = await asyncio.to_thread(
-                self.model.generate_content,
-                prompt,
-                generation_config=self.generation_config
+                self.client.models.generate_content,
+                model=self.model_name,
+                contents=prompt,
+                config=self.generation_config
             )
             
             sql = response.text.strip()

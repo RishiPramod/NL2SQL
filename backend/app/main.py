@@ -277,9 +277,12 @@ Format as clear, concise bullet points.
 """
         
         logger.info(f"🧠 Generating insights for query: '{user_query}'")
-        response = gemini_client.model.generate_content(
-            insights_prompt,
-            generation_config=gemini_client.generation_config
+        import asyncio
+        response = await asyncio.to_thread(
+            gemini_client.client.models.generate_content,
+            model=gemini_client.model,
+            contents=insights_prompt,
+            config=gemini_client.generation_config
         )
         
         insights = response.text.strip()
@@ -378,9 +381,12 @@ IMPORTANT:
 
         
         logger.info(f"📊 Generating visualization for query: '{user_query}'")
-        response = gemini_client.model.generate_content(
-            aggregation_prompt,
-            generation_config=gemini_client.generation_config
+        import asyncio
+        response = await asyncio.to_thread(
+            gemini_client.client.models.generate_content,
+            model=gemini_client.model,
+            contents=aggregation_prompt,
+            config=gemini_client.generation_config
         )
         
         # Parse response
@@ -632,15 +638,12 @@ async def test_database_schema():
 async def list_gemini_models():
     """List available Gemini models"""
     try:
-        import google.generativeai as genai
+        from google import genai as genai_new
         
         logger.info("🔍 Listing available Gemini models")
         
-        # Configure API using existing settings
-        genai.configure(api_key=settings.gemini_api_key)
-        
-        # Get all available models
-        models = list(genai.list_models())
+        client = genai_new.Client(api_key=settings.gemini_api_key)
+        models = client.models.list()
         
         model_info = []
         generation_models = []
@@ -648,24 +651,16 @@ async def list_gemini_models():
         for model in models:
             info = {
                 "name": model.name,
-                "display_name": model.display_name,
-                "supported_methods": list(model.supported_generation_methods) if hasattr(model, 'supported_generation_methods') else []
+                "display_name": getattr(model, 'display_name', model.name),
             }
-            
-            if hasattr(model, 'description'):
-                info["description"] = model.description
-            
             model_info.append(info)
-            
-            # Check if it supports generateContent
-            if 'generateContent' in info["supported_methods"]:
-                generation_models.append(model.name)
+            generation_models.append(model.name)
         
-        logger.info(f"✅ Found {len(models)} total models, {len(generation_models)} support generateContent")
+        logger.info(f"✅ Found {len(model_info)} models")
         
         return {
             "success": True,
-            "total_models": len(models),
+            "total_models": len(model_info),
             "all_models": model_info,
             "generation_models": generation_models,
             "recommended": generation_models[0] if generation_models else None
